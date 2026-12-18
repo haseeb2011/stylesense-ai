@@ -2,6 +2,8 @@
 
 Personal Fashion, Hairstyle & Cosmetic Skincare Atelier built with Next.js App Router, TypeScript, and Tailwind CSS.
 
+**Live App:** https://stylesense-ai-tau.vercel.app
+
 ## Features
 - **Authentication & Personal Profile**: PBKDF2 + HMAC-SHA256 signed session cookies, editable preferences (presentation, age range, clothing styles, hairstyles, color palette, budget, occasions, skincare concerns, styling goals), and profile photo.
 - **Fashion Studio**: Curated wardrobe catalog + free-tier rate-limited Gemini Flash personalized outfit combinations, outfit detail drawers, and one-click try-on launch.
