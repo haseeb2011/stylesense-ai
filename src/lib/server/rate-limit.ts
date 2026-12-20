@@ -4,15 +4,31 @@ interface RateLimitBucket {
   dayKey: string;
 }
 
-const buckets = new Map<string, RateLimitBucket>();
+const clientBuckets = new Map<string, RateLimitBucket>();
+const globalBucket: RateLimitBucket = {
+  timestamps: [],
+  dailyCount: 0,
+  dayKey: new Date().toISOString().slice(0, 10),
+};
 
-// Conservative free-tier defaults for Gemini Flash (10 RPM / 450 RPD soft cap per deployment instance)
-const MAX_RPM = 10;
-const WINDOW_MS = 60_000;
-const MAX_DAILY = 450;
+const clientInFlight = new Map<string, number>();
+let globalInFlight = 0;
+let upstreamCooldownUntil = 0;
+
+// Free-tier protective caps (aligned with Gemini Flash-Lite free tier: <= 15 RPM)
+export const FREE_TIER_LIMITS = {
+  clientRpm: 8,
+  clientRpd: 120,
+  globalRpm: 12,
+  globalRpd: 450,
+  maxClientConcurrent: 2,
+  maxGlobalConcurrent: 6,
+  windowMs: 60_000,
+} as const;
 
 export interface RateLimitResult {
   allowed: boolean;
+  reason?: "COOLDOWN" | "CONCURRENCY" | "CLIENT_RPM" | "CLIENT_RPD" | "GLOBAL_RPM" | "GLOBAL_RPD";
   remainingMinute: number;
   remainingDay: number;
   retryAfterSeconds: number;
@@ -22,41 +38,130 @@ function getDayKey(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
-export function checkGeminiRateLimit(clientKey: string): RateLimitResult {
-  const now = Date.now();
-  const dayKey = getDayKey();
-  let bucket = buckets.get(clientKey);
-
-  if (!bucket) {
-    bucket = { timestamps: [], dailyCount: 0, dayKey };
-    buckets.set(clientKey, bucket);
-  }
-
+function refreshBucket(bucket: RateLimitBucket, now: number, dayKey: string): void {
   if (bucket.dayKey !== dayKey) {
     bucket.dayKey = dayKey;
     bucket.dailyCount = 0;
   }
+  bucket.timestamps = bucket.timestamps.filter((ts) => now - ts < FREE_TIER_LIMITS.windowMs);
+}
 
-  bucket.timestamps = bucket.timestamps.filter((ts) => now - ts < WINDOW_MS);
+export function setUpstreamCooldown(seconds = 30): void {
+  const clamped = Math.min(120, Math.max(5, Math.ceil(seconds)));
+  const target = Date.now() + clamped * 1000;
+  if (target > upstreamCooldownUntil) {
+    upstreamCooldownUntil = target;
+  }
+}
 
-  if (bucket.dailyCount >= MAX_DAILY) {
+export function getCooldownSeconds(): number {
+  const diff = upstreamCooldownUntil - Date.now();
+  return diff > 0 ? Math.ceil(diff / 1000) : 0;
+}
+
+export function acquireAiConcurrencySlot(clientKey: string): { ok: boolean; reason?: string } {
+  const activeClient = clientInFlight.get(clientKey) || 0;
+  if (activeClient >= FREE_TIER_LIMITS.maxClientConcurrent) {
+    return {
+      ok: false,
+      reason: "Too many simultaneous AI requests from your session. Please wait for the current one to finish.",
+    };
+  }
+  if (globalInFlight >= FREE_TIER_LIMITS.maxGlobalConcurrent) {
+    return {
+      ok: false,
+      reason: "Studio AI queue is currently at capacity. Please retry in a few seconds.",
+    };
+  }
+  clientInFlight.set(clientKey, activeClient + 1);
+  globalInFlight += 1;
+  return { ok: true };
+}
+
+export function releaseAiConcurrencySlot(clientKey: string): void {
+  const activeClient = clientInFlight.get(clientKey) || 0;
+  if (activeClient <= 1) clientInFlight.delete(clientKey);
+  else clientInFlight.set(clientKey, activeClient - 1);
+  globalInFlight = Math.max(0, globalInFlight - 1);
+}
+
+export function checkGeminiRateLimit(clientKey: string, enforceGlobal = true): RateLimitResult {
+  const now = Date.now();
+  const dayKey = getDayKey();
+
+  const cooldown = getCooldownSeconds();
+  if (cooldown > 0) {
     return {
       allowed: false,
+      reason: "COOLDOWN",
+      remainingMinute: 0,
+      remainingDay: Math.max(0, FREE_TIER_LIMITS.globalRpd - globalBucket.dailyCount),
+      retryAfterSeconds: cooldown,
+    };
+  }
+
+  let bucket = clientBuckets.get(clientKey);
+  if (!bucket) {
+    bucket = { timestamps: [], dailyCount: 0, dayKey };
+    clientBuckets.set(clientKey, bucket);
+  }
+
+  refreshBucket(bucket, now, dayKey);
+  refreshBucket(globalBucket, now, dayKey);
+
+  if (bucket.dailyCount >= FREE_TIER_LIMITS.clientRpd) {
+    return {
+      allowed: false,
+      reason: "CLIENT_RPD",
       remainingMinute: 0,
       remainingDay: 0,
       retryAfterSeconds: 3600,
     };
   }
 
-  if (bucket.timestamps.length >= MAX_RPM) {
+  if (bucket.timestamps.length >= FREE_TIER_LIMITS.clientRpm) {
     const oldest = bucket.timestamps[0];
-    const retryAfterSeconds = Math.max(1, Math.ceil((WINDOW_MS - (now - oldest)) / 1000));
+    const retryAfterSeconds = Math.max(
+      1,
+      Math.ceil((FREE_TIER_LIMITS.windowMs - (now - oldest)) / 1000)
+    );
     return {
       allowed: false,
+      reason: "CLIENT_RPM",
       remainingMinute: 0,
-      remainingDay: Math.max(0, MAX_DAILY - bucket.dailyCount),
+      remainingDay: Math.max(0, FREE_TIER_LIMITS.clientRpd - bucket.dailyCount),
       retryAfterSeconds,
     };
+  }
+
+  if (enforceGlobal) {
+    if (globalBucket.dailyCount >= FREE_TIER_LIMITS.globalRpd) {
+      return {
+        allowed: false,
+        reason: "GLOBAL_RPD",
+        remainingMinute: 0,
+        remainingDay: 0,
+        retryAfterSeconds: 3600,
+      };
+    }
+
+    if (globalBucket.timestamps.length >= FREE_TIER_LIMITS.globalRpm) {
+      const oldest = globalBucket.timestamps[0];
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil((FREE_TIER_LIMITS.windowMs - (now - oldest)) / 1000)
+      );
+      return {
+        allowed: false,
+        reason: "GLOBAL_RPM",
+        remainingMinute: 0,
+        remainingDay: Math.max(0, FREE_TIER_LIMITS.globalRpd - globalBucket.dailyCount),
+        retryAfterSeconds,
+      };
+    }
+
+    globalBucket.timestamps.push(now);
+    globalBucket.dailyCount += 1;
   }
 
   bucket.timestamps.push(now);
@@ -64,8 +169,20 @@ export function checkGeminiRateLimit(clientKey: string): RateLimitResult {
 
   return {
     allowed: true,
-    remainingMinute: Math.max(0, MAX_RPM - bucket.timestamps.length),
-    remainingDay: Math.max(0, MAX_DAILY - bucket.dailyCount),
+    remainingMinute: Math.max(
+      0,
+      Math.min(
+        FREE_TIER_LIMITS.clientRpm - bucket.timestamps.length,
+        FREE_TIER_LIMITS.globalRpm - globalBucket.timestamps.length
+      )
+    ),
+    remainingDay: Math.max(
+      0,
+      Math.min(
+        FREE_TIER_LIMITS.clientRpd - bucket.dailyCount,
+        FREE_TIER_LIMITS.globalRpd - globalBucket.dailyCount
+      )
+    ),
     retryAfterSeconds: 0,
   };
 }
@@ -73,27 +190,59 @@ export function checkGeminiRateLimit(clientKey: string): RateLimitResult {
 export function peekGeminiRateLimit(clientKey: string): RateLimitResult {
   const now = Date.now();
   const dayKey = getDayKey();
-  const bucket = buckets.get(clientKey);
-  if (!bucket) {
+  const cooldown = getCooldownSeconds();
+  refreshBucket(globalBucket, now, dayKey);
+
+  const bucket = clientBuckets.get(clientKey);
+  if (bucket) {
+    refreshBucket(bucket, now, dayKey);
+  }
+
+  const clientCount = bucket ? bucket.timestamps.length : 0;
+  const clientDaily = bucket ? bucket.dailyCount : 0;
+
+  if (cooldown > 0) {
     return {
-      allowed: true,
-      remainingMinute: MAX_RPM,
-      remainingDay: MAX_DAILY,
-      retryAfterSeconds: 0,
+      allowed: false,
+      reason: "COOLDOWN",
+      remainingMinute: 0,
+      remainingDay: Math.max(0, FREE_TIER_LIMITS.clientRpd - clientDaily),
+      retryAfterSeconds: cooldown,
     };
   }
-  const active = bucket.timestamps.filter((ts) => now - ts < WINDOW_MS);
-  const daily = bucket.dayKey === dayKey ? bucket.dailyCount : 0;
-  const retryAfterSeconds =
-    active.length >= MAX_RPM
-      ? Math.max(1, Math.ceil((WINDOW_MS - (now - active[0])) / 1000))
+
+  const clientRetry =
+    bucket && clientCount >= FREE_TIER_LIMITS.clientRpm
+      ? Math.max(1, Math.ceil((FREE_TIER_LIMITS.windowMs - (now - bucket.timestamps[0])) / 1000))
+      : 0;
+  const globalRetry =
+    globalBucket.timestamps.length >= FREE_TIER_LIMITS.globalRpm
+      ? Math.max(
+          1,
+          Math.ceil((FREE_TIER_LIMITS.windowMs - (now - globalBucket.timestamps[0])) / 1000)
+        )
       : 0;
 
+  const remainingMinute = Math.max(
+    0,
+    Math.min(
+      FREE_TIER_LIMITS.clientRpm - clientCount,
+      FREE_TIER_LIMITS.globalRpm - globalBucket.timestamps.length
+    )
+  );
+  const remainingDay = Math.max(
+    0,
+    Math.min(
+      FREE_TIER_LIMITS.clientRpd - clientDaily,
+      FREE_TIER_LIMITS.globalRpd - globalBucket.dailyCount
+    )
+  );
+
   return {
-    allowed: active.length < MAX_RPM && daily < MAX_DAILY,
-    remainingMinute: Math.max(0, MAX_RPM - active.length),
-    remainingDay: Math.max(0, MAX_DAILY - daily),
-    retryAfterSeconds,
+    allowed: remainingMinute > 0 && remainingDay > 0,
+    remainingMinute,
+    remainingDay,
+    retryAfterSeconds: Math.max(clientRetry, globalRetry),
   };
 }
 

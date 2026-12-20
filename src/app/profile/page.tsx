@@ -88,6 +88,8 @@ function ProfileEditor({
   const [savedNotice, setSavedNotice] = useState(false);
   const [healthStatus, setHealthStatus] = useState<{
     geminiConfigured: boolean;
+    freeModels?: string[];
+    limits?: { clientRpm: number; clientRpd: number };
     rateLimit?: { remainingMinute: number; remainingDay: number };
   } | null>(null);
 
@@ -281,10 +283,11 @@ function ProfileEditor({
             </div>
             {healthStatus && (
               <span className="rounded-full border border-[#CFC4B4] bg-[#FFFDF9] px-3 py-1 text-xs text-[#5B544D]">
-                Gemini Vision: {healthStatus.geminiConfigured ? "Active" : "Needs key"} •{" "}
+                Gemini Free Tier ({healthStatus.freeModels?.[0] || "gemini-3.5-flash-lite"}):{" "}
+                {healthStatus.geminiConfigured ? "Active" : "Needs key"} •{" "}
                 {healthStatus.rateLimit
-                  ? `${healthStatus.rateLimit.remainingMinute}/10 RPM left`
-                  : "Rate limiter active"}
+                  ? `${healthStatus.rateLimit.remainingMinute}/${healthStatus.limits?.clientRpm || 8} RPM · ${healthStatus.rateLimit.remainingDay}/${healthStatus.limits?.clientRpd || 120} RPD left`
+                  : "Rate guard active"}
               </span>
             )}
           </div>

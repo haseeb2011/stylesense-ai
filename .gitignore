@@ -47,6 +47,9 @@ MEMORY.md
 # vercel
 .vercel
 
+# remotion local video project (large rendered mp4 & dependencies)
+stylesense-video/
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts
